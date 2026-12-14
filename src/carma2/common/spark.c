@@ -8257,6 +8257,12 @@ void C2_NAKED C2_HOOK_FASTCALL RenderSparks(br_pixelmap* pRender_screen, br_pixe
             ts = 0.1f;
         }
         BrVector3Scale(&gSparks[i].v, &gSparks[i].v, ts);
+#ifdef __DREAMCAST__
+        /* each spark is a model drawn on its own (~15 us): with a crowd of them, every other one */
+        if ((i & 1) && __builtin_popcount(gSpark_flags) > 12) {
+            continue;
+        }
+#endif
         if (gNo_2d_effects) {
             SetLineModelCols(gSparks[i].colour);
         }

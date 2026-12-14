@@ -12,7 +12,7 @@ extern int gDCFogOn; /* dcrend/video.c: world polygons are being drawn */
 /* In-game tuner (L+R+Y, dc_input.c): the fog values by hand, to find by eye what the retail game does. */
 enum { T_R, T_G, T_B, T_A, T_START, T_END, T_CURVE, T_DENS, T_COUNT };
 static int gTune_on, gTune_sel, gTune_set;
-#define FOG_DENSER 1.87f /* chosen by eye with the tuner: the 2x reach thins the fog */
+#define FOG_DENSER 1.0f /* solid fog at the end of the view: 1.87 (chosen by eye) made it solid at ~1.07x the retail reach, which hid the whole LOD1 band */
 static unsigned gTune_gen;
 static float gTune[T_COUNT] = { 128, 128, 128, 255, 5, 70, 1, FOG_DENSER };
 static const char* const kTune_name[T_COUNT] = { "R", "G", "B", "A", "INICIO m", "FIN m", "CURVA 0=lin 1=log", "DENS x" };
@@ -22,8 +22,8 @@ static const float kTune_max[T_COUNT] = { 255, 255, 255, 255, 400, 800, 1, 200 }
 
 /* The second page of the same combination: how far each level of detail reaches, as a
  * multiple of the retail draw distance. LOD0 is the full detail, LOD1 the whole view
- * (the far models between both). Kept while the page is closed. */
-extern float gDCLod0Mult, gDCLodMult; /* graphics.c */
+ * (the far models between both), CUTOUT where track columns stop being drawn. Kept while the page is closed. */
+extern float gDCLod0Mult, gDCLodMult, gDCCutMult, gDCBaseReach; /* graphics.c */
 static int gDist_on, gDist_sel;
 
 static void DistanceAdjust(int pSel, int pAdjust, int pReset) {
@@ -32,9 +32,10 @@ static void DistanceAdjust(int pSel, int pAdjust, int pReset) {
     if (pReset) {
         gDCLod0Mult = 1.0f;
         gDCLodMult = 2.0f;
+        gDCCutMult = 2.0f;
     }
-    gDist_sel = (gDist_sel + pSel + 2) % 2;
-    v = gDist_sel == 0 ? &gDCLod0Mult : &gDCLodMult;
+    gDist_sel = (gDist_sel + pSel + 3) % 3;
+    v = gDist_sel == 0 ? &gDCLod0Mult : gDist_sel == 1 ? &gDCLodMult : &gDCCutMult;
     *v += pAdjust * 0.25f;
     *v = *v < 0.5f ? 0.5f : *v > 6.0f ? 6.0f : *v;
 }
@@ -101,11 +102,13 @@ int DCFogTuneLine(int pRow, char* pOut, int pSize) {
     if (gDist_on) {
         if (pRow == 0) {
             snprintf(pOut, pSize, "DISTANCIA L+R: Y sale X base");
-        } else if (pRow <= 2) {
-            snprintf(pOut, pSize, "%c%s x%.2f", pRow - 1 == gDist_sel ? '>' : ' ', pRow == 1 ? "LOD0 detalle" : "LOD1 vista",
-                pRow == 1 ? gDCLod0Mult : gDCLodMult);
+        } else if (pRow <= 3) {
+            const float m = pRow == 1 ? gDCLod0Mult : pRow == 2 ? gDCLodMult : gDCCutMult;
+
+            snprintf(pOut, pSize, "%c%s x%.2f %.0fm", pRow - 1 == gDist_sel ? '>' : ' ',
+                pRow == 1 ? "LOD0 detalle" : pRow == 2 ? "LOD1 vista" : "CUTOUT", m, m * gDCBaseReach);
         }
-        return pRow <= 2;
+        return pRow <= 3;
     }
     if (!gTune_on || pRow > T_COUNT) {
         return 0;

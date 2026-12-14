@@ -269,4 +269,10 @@ void DCMusicStatus(int* pTrack, unsigned* pSecond, int* pVolume) {
     *pVolume = gVolume;
 }
 
-void C2_HOOK_FASTCALL PDS3ServiceCDA(tS32 pDelta_time) { (void)pDelta_time; }
+void DCServiceSampleChannels(void); /* dc_audio.c */
+
+/* S3Service calls this every frame: the only per-frame hook the platform gets. */
+void C2_HOOK_FASTCALL PDS3ServiceCDA(tS32 pDelta_time) {
+    (void)pDelta_time;
+    DCServiceSampleChannels();
+}

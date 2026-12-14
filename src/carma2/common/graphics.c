@@ -1,4 +1,5 @@
 #include "graphics.h"
+#include "dc_prof.h"
 
 #include "car.h"
 #include "controls.h"
@@ -1032,13 +1033,16 @@ void C2_NAKED C2_HOOK_FASTCALL RenderAFrame(int pDepth_mask_on) {
     }
     gRendering_mirror = 0;
     for (i = 0; i < 1; i++) {
-        DoACompleteRenderPass(0, &gCamera_to_world, gCamera, gRender_screen, gDepth_buffer);
+        DC_PROF(eDCProf_pass, DoACompleteRenderPass(0, &gCamera_to_world, gCamera, gRender_screen, gDepth_buffer));
     }
     gCamera->t.t.mat = old_camera_matrix;
     if (gMirror_on__graphics) {
         DoACompleteRenderPass(1, &gRearview_camera_to_world, gRearview_camera, gRearview_screen, gRearview_depth_buffer);
         gRearview_camera->t.t.mat = old_mirror_cam_matrix;
     }
+#ifdef __DREAMCAST__
+    const uint64_t dc_hud_at = timer_us_gettime64();
+#endif
     RenderTintedPolys();
     if (gMap_view != 2) {
         DimAFewBits();
@@ -1073,14 +1077,15 @@ void C2_NAKED C2_HOOK_FASTCALL RenderAFrame(int pDepth_mask_on) {
     }
     gRender_screen->pixels = old_pixels;
 #ifdef __DREAMCAST__
+    gDCProfUs[eDCProf_hud] += timer_us_gettime64() - dc_hud_at;
     {
         extern void DCRaceFrame(br_pixelmap * pScreen, const float* pPos, int pWheels); /* dc_stats.c */
-        DCRaceFrame(gBack_screen, gProgram_state.current_car.car_master_actor->t.t.translate.t.v,
-            gProgram_state.current_car.number_of_wheels_on_ground);
+        DC_PROF(eDCProf_meter, DCRaceFrame(gBack_screen, gProgram_state.current_car.car_master_actor->t.t.translate.t.v,
+            gProgram_state.current_car.number_of_wheels_on_ground));
     }
 #endif
     if (!gPalette_fade_time || GetRaceTime() > gPalette_fade_time + 500u) {
-        PDScreenBufferSwap(0);
+        DC_PROF(eDCProf_swap, PDScreenBufferSwap(0));
     }
     if (gAction_replay_mode) {
         DoActionReplayPostSwap();
@@ -5001,6 +5006,22 @@ extern float gDCSizeCull; /* dcrend/video.c */
  * the retail distance is drawn with the far models of the track (brucetrk.c). 1 = as the retail game. */
 float gDCLodMult = 2.0f;
 float gDCLod0Mult = 1.0f; /* full detail reach; both are tuned in game (dc_fog.c) */
+float gDCCutMult = 2.0f; /* cutout: no track column is drawn past it (dc_fog.c) */
+float gDCAutoMult = 2.0f; /* dc_stats.c: lowered while the CPU is over its budget; 1 is the retail reach, below it only the full-detail part shrinks */
+/* the reach this frame: the tuned one, capped by the automatic one (never under the retail reach) */
+static float DCLodMultNow(void) {
+    const float a = gDCAutoMult < 1.0f ? 1.0f : gDCAutoMult;
+
+    return gDCLodMult < a ? gDCLodMult : a;
+}
+static float DCCutMultNow(void) {
+    const float a = gDCAutoMult < 1.0f ? 1.0f : gDCAutoMult;
+
+    return gDCCutMult < a ? gDCCutMult : a;
+}
+int gDCProfTrace;
+float gDCBaseReach; /* the retail reach of this frame, for the tuner's metres */
+extern float gDCCutDist2; /* brucetrk.c */
 extern float gDCFarDist2; /* brucetrk.c */
 extern br_scalar gYon_factor;
 #ifdef CARPOCALYPSE2_DC_LODTEST
@@ -5069,7 +5090,7 @@ static void DCStartWorldFog(void) {
      * scaling the start too left nothing to see within the length of a street. */
     {
         float start = DepthCueingShiftToDistance(-gProgram_state.current_depth_effect.start);
-        float end = DepthCueingShiftToDistance(gProgram_state.current_depth_effect.end) * gDCLodMult;
+        float end = DepthCueingShiftToDistance(gProgram_state.current_depth_effect.end) * (DCCutMultNow() < DCLodMultNow() ? DCCutMultNow() : DCLodMultNow()); /* solid where the drawing stops */
 
         if (gProgram_state.current_depth_effect.type == eDepth_effect_none) {
             start = 5.0f;
@@ -5180,7 +5201,7 @@ void C2_NAKED C2_HOOK_FASTCALL DoARenderPass(br_matrix34* pMat34, br_actor* pCam
     }
     DoSpecialCameraEffect(pCamera, pMat34);
     if (pShadows) {
-        RenderShadows(gUniverse_actor, &gProgram_state.track_spec, pCamera, pMat34);
+        DC_PROF(eDCProf_shadows, RenderShadows(gUniverse_actor, &gProgram_state.track_spec, pCamera, pMat34));
     }
     FixificateClipulatingPlaneyThings();
 #ifdef __DREAMCAST__
@@ -5188,22 +5209,30 @@ void C2_NAKED C2_HOOK_FASTCALL DoARenderPass(br_matrix34* pMat34, br_actor* pCam
 #ifdef CARPOCALYPSE2_DC_LODTEST
     DCLodFrameBegin(gDCTrackReach);
 #endif
-    gDCFarDist2 = 0.0f;
-    if (gDCLodMult > gDCLod0Mult) { /* far models beyond LOD0's reach */
-        gDCFarDist2 = gDCTrackReach * gDCLod0Mult * gDCTrackReach * gDCLod0Mult;
+    {
+        const float lod = DCLodMultNow(), cut = DCCutMultNow();
+
+        gDCFarDist2 = 0.0f;
+        if (lod > gDCLod0Mult) { /* far models beyond LOD0's reach */
+            gDCFarDist2 = gDCTrackReach * gDCLod0Mult * gDCTrackReach * gDCLod0Mult;
+        }
+        gDCBaseReach = gDCTrackReach;
+        /* measured to the column centre: one column more, or its near half leaves a hole */
+        gDCCutDist2 = gDCTrackReach * cut + gProgram_state.track_spec.column_size_x;
+        gDCCutDist2 *= gDCCutDist2;
+        gDCTrackReach *= cut < lod ? cut : lod;
+        camera_data->yon_z *= lod;
     }
-    gDCTrackReach *= gDCLodMult;
-    camera_data->yon_z *= gDCLodMult;
     DCStartWorldFog();
     {
-        static float last_reach; /* one line per level or setting, on the serial console */
+        static float last_reach; /* one line per level or setting, on the serial console (not per automatic step: serial output is slow) */
 
-        if (gDCTrackReach != last_reach) {
-            last_reach = gDCTrackReach;
+        if (gDCBaseReach * gDCLodMult * gDCCutMult != last_reach) {
+            last_reach = gDCBaseReach * gDCLodMult * gDCCutMult;
             printf("[dist] yon %.2f factor %.3f reach %.2f fog %d %.2f..%.2f rgb %d,%d,%d\n", camera_data->yon_z, gYon_factor,
                 gDCTrackReach, gProgram_state.current_depth_effect.type,
                 DepthCueingShiftToDistance(-gProgram_state.current_depth_effect.start),
-                DepthCueingShiftToDistance(gProgram_state.current_depth_effect.end) * gDCLodMult,
+                DepthCueingShiftToDistance(gProgram_state.current_depth_effect.end) * DCLodMultNow(),
                 gProgram_state.current_depth_effect.colour.red, gProgram_state.current_depth_effect.colour.green,
                 gProgram_state.current_depth_effect.colour.blue);
         }
@@ -5224,16 +5253,30 @@ void C2_NAKED C2_HOOK_FASTCALL DoARenderPass(br_matrix34* pMat34, br_actor* pCam
         }
     }
     BrSetScreenZOffset(0);
-    ProcessTrack(gUniverse_actor, &gProgram_state.track_spec, pCamera, pMat34);
-    BrZbsSceneRenderAdd(gNon_track_actor);
-    RenderLimbs();
-    RenderLollipops(pColour, pDepth, pCamera, pMat34);
-    /* FIXME: DepthEffect(pColour, pDepth) in software render mode? */
-    if (pEffects) {
-        RenderSparks(pColour, pDepth, pCamera, pMat34, gFrame_period);
-        RenderSmoke(pColour, pDepth, pCamera, pMat34, gFrame_period);
-        RenderElectroBastardRays(pColour, pDepth, pCamera, pMat34, gFrame_period);
+    DC_PROF(eDCProf_track, ProcessTrack(gUniverse_actor, &gProgram_state.track_spec, pCamera, pMat34));
+#ifdef __DREAMCAST__
+    {
+        extern unsigned gDCStat[3];  /* dcrend/gstored.c */
+        extern unsigned gDCCarStat[2]; /* dc_stats.c: groups, faces of the non-track actors */
+        const unsigned groups = gDCStat[0], faces = gDCStat[2];
+
+        DC_PROF(eDCProf_cars, BrZbsSceneRenderAdd(gNon_track_actor));
+        gDCCarStat[0] += gDCStat[0] - groups;
+        gDCCarStat[1] += gDCStat[2] - faces;
     }
+#else
+    BrZbsSceneRenderAdd(gNon_track_actor);
+#endif
+    DC_PROF(eDCProf_effects, {
+        RenderLimbs();
+        RenderLollipops(pColour, pDepth, pCamera, pMat34);
+        /* FIXME: DepthEffect(pColour, pDepth) in software render mode? */
+        if (pEffects) {
+            RenderSparks(pColour, pDepth, pCamera, pMat34, gFrame_period);
+            RenderSmoke(pColour, pDepth, pCamera, pMat34, gFrame_period);
+            RenderElectroBastardRays(pColour, pDepth, pCamera, pMat34, gFrame_period);
+        }
+    });
     BrZbsSceneRenderEnd();
 #ifdef __DREAMCAST__
 #ifdef CARPOCALYPSE2_DC_LODTEST

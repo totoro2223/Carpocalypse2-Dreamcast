@@ -9427,6 +9427,33 @@ intptr_t C2_HOOK_CDECL TurnOffNonGroovers(br_actor* pActor, void* pData) {
 }
 
 // FUNCTION: CARMA2_HW 0x0041f110
+#ifdef __DREAMCAST__
+/* Rivals in front of the camera nearer than pCar (pD2: its squared distance). With the
+ * whole grid in view every rival was within the full-detail distance. */
+static int DCRivalsNearer(const tCar_spec* pCar, float pD2) {
+    const br_vector3* cam = (const br_vector3*)gCamera_to_world.m[3];
+    int k, n = 0;
+
+    for (k = 0; k < gNum_active_cars; k++) {
+        const tCar_spec* o = gActive_car_list[k];
+        const br_vector3* p;
+
+        if (o == NULL || o == pCar || o == &gProgram_state.current_car || o->driver <= eDriver_oppo - 1
+            || o->car_master_actor->render_style == BR_RSTYLE_NONE) {
+            continue;
+        }
+        p = &o->car_master_actor->t.t.translate.t;
+        /* the camera looks down its -z */
+        if ((p->v[0] - cam->v[0]) * gCamera_to_world.m[2][0] + (p->v[1] - cam->v[1]) * gCamera_to_world.m[2][1]
+                + (p->v[2] - cam->v[2]) * gCamera_to_world.m[2][2] < 0.0f
+            && Vector3DistanceSquared(p, cam) < pD2) {
+            n++;
+        }
+    }
+    return n;
+}
+#endif
+
 void C2_HOOK_FASTCALL DoLODCarModels(void) {
     int i;
     int j;
@@ -9441,7 +9468,23 @@ void C2_HOOK_FASTCALL DoLODCarModels(void) {
         car = gActive_car_list[i];
         if (car != NULL && car->driver > eDriver_oppo - 1 && car->car_master_actor->render_style != BR_RSTYLE_NONE) {
             level = Vector3DistanceSquared(&car->car_master_actor->t.t.translate.t, (br_vector3*)gCamera_to_world.m[3]);
+#ifdef __DREAMCAST__
+            {
+                extern float gDCAutoMult; /* graphics.c: 2 with CPU to spare, down to 1 when over budget */
+
+                factor = gCar_simplification_factor[gGraf_spec_index][gCar_simplification_level];
+                if (car != &gProgram_state.current_car) {
+                    /* rivals take their simpler model nearer than the original (~20 units): ~14 with CPU
+                     * to spare, ~10 when over budget; nearer than that looked bad */
+                    factor *= gDCAutoMult > 1.0f ? 0.25f * gDCAutoMult : 0.25f;
+                    if (DCRivalsNearer(car, level) >= (gDCAutoMult > 1.5f ? 5 : gDCAutoMult > 1.1f ? 4 : 3)) {
+                        factor = 0.0f; /* simpler model (44-164 faces against 600-870): only the nearest rivals in view keep full detail */
+                    }
+                }
+            }
+#else
             factor = gCar_simplification_factor[gGraf_spec_index][gCar_simplification_level];
+#endif
             if (!(factor >= gFloat_00589848)) {
                 level = BR_SCALAR_MAX;
             } else {

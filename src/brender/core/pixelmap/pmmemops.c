@@ -69,10 +69,10 @@ br_uint_8 g_endMasks[9] = {
 
 #define COLOR_BITS_BLOCK(SIZE, WRITE, SRC, DEST, COLOUR)                                                    \
     do {                                                                                                    \
-        br_uint_8* src_ptr = (SRC);                                                                         \
-        void* dest_ptr = (DEST);                                                                            \
-        for (; height != 0; height--, src_ptr += s_stride, dest_ptr = (br_uint_8*)dest_ptr + dest_stride) { \
-            br_uint_32 remaining_row = row_bytes;                                                           \
+        for (; height != 0; height--, (SRC) = (br_uint_8*)(SRC) + s_stride, (DEST) = (br_uint_8*)(DEST) + dest_stride) { \
+            br_uint_8* src_ptr = (br_uint_8*)(SRC);                                                         \
+            void* dest_ptr = (DEST);                                                                        \
+            int remaining_row = (int)row_bytes; /* signed: the test below is >= 0 */                        \
             br_uint_8 bits = *src_ptr & start_mask;                                                         \
                                                                                                             \
             for (; remaining_row >= 0; remaining_row--) {                                                   \
@@ -80,7 +80,7 @@ br_uint_8 g_endMasks[9] = {
                 ++src_ptr;                                                                                  \
                 dest_ptr = (br_uint_8*)dest_ptr + 8 * (SIZE);                                               \
                 bits = *src_ptr;                                                                            \
-                if (remaining_row == 0) {                                                                   \
+                if (remaining_row == 1) { /* the next byte is the last one */                               \
                     bits &= end_mask;                                                                       \
                 }                                                                                           \
             }                                                                                               \

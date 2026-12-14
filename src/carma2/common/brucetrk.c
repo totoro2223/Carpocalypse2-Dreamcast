@@ -47,6 +47,7 @@ br_scalar gYon_factor = 0.25f;
  * ("&..."). A column beyond gDCFarDist2 (squared distance from the camera; 0 = never) is drawn with
  * the "L" models, beyond twice that distance with the "M" ones, and without accessories. */
 float gDCFarDist2;
+float gDCCutDist2; /* squared: columns past it are not drawn at all (graphics.c) */
 extern br_colour gDCWhite_vertex_colours[1]; /* core/v1db/prepmesh.c */
 extern int gDCFar_groups; /* dcrend/gstored.c */
 unsigned gDCFarSwapped; /* columns drawn with far models (dc_lodtest.c) */
@@ -456,6 +457,14 @@ void DCTrackAdd(br_actor* pActor, tTrack_spec* pSpec, int pX, int pZ, br_matrix3
 
     if (DCPvsHidden(pX, pZ) || (gDCColCull && DCColumnCulled(pSpec, pX, pZ))) {
         return;
+    }
+    {
+        const float dx = pSpec->origin_x + (pX + 0.5f) * pSpec->column_size_x - pCamera->m[3][0];
+        const float dz = pSpec->origin_z + (pZ + 0.5f) * pSpec->column_size_z - pCamera->m[3][2];
+
+        if (gDCCutDist2 > 0.0f && dx * dx + dz * dz > gDCCutDist2) {
+            return;
+        }
     }
     if (range != NULL && range->count != 0) {
         const float dx = pSpec->origin_x + (pX + 0.5f) * pSpec->column_size_x - pCamera->m[3][0];

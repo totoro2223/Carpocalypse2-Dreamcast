@@ -1071,6 +1071,9 @@ void C2_HOOK_STDCALL PrepareGroups(br_model* model) {
     BrMemSet(v11g, 0, ng * sizeof(v11group)); /* unused_0x22: far counts (brucetrk.c), none yet */
 #endif
     v11m->ngroups = ng;
+#ifdef __DREAMCAST__
+    v11m->flags = model->flags; /* the renderer reads DC_MODF_SKID */
+#endif
 
     model->flags &= ~BR_MODF_USED_PREPARED_USER;
 

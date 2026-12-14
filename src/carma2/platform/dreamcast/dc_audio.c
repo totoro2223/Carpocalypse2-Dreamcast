@@ -314,6 +314,22 @@ int C2_HOOK_FASTCALL PDS3IsSamplePlaying(tS3_channel* pChannel) {
     return 0;
 }
 
+/* S3 only frees an outlet channel once something notices its sound ended: without
+ * this poll (the SDL3 backend does the same) finished one-shots kept their channels,
+ * and a new sound of equal or lower priority (countdown, explosions) was dropped. */
+void DCServiceSampleChannels(void) {
+    tS3_outlet* o;
+    tS3_channel* c;
+
+    for (o = gS3_state.outlets; o != NULL; o = o->next) {
+        for (c = o->channel_list; c != NULL; c = c->next) {
+            if (c->active && !c->needs_service && c->type == 0 && !c->spatial_sound) { /* 3D ones: S3Service3D */
+                PDS3IsSamplePlaying(c);
+            }
+        }
+    }
+}
+
 /* Changes volume, pan and pitch of a sound that is already playing. */
 static void UpdateVoice(const tS3_channel* pChannel) {
     tDC_sample* sample = ChannelSample(pChannel);

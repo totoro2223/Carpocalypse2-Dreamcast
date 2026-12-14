@@ -357,16 +357,14 @@ static br_uint_32 PackColour(float a, float r, float g, float b) {
 #undef CH
 }
 
-/* The polygon header of a group. Building one costs more than the few
- * different ones a frame needs, so they are kept, keyed on every input. */
-static void PolyHeader(pvr_poly_hdr_t* hdr, pvr_list_t list, const br_buffer_stored* tex, int filter_linear,
+/* The polygon header of a group. Building one is slow, so each texture keeps the
+ * last one built for it (a shared hashed table missed about one group in five);
+ * the untextured ones have a slot per list and flags. */
+static void PolyHeader(pvr_poly_hdr_t* hdr, pvr_list_t list, br_buffer_stored* tex, int filter_linear,
     int fog, int depth_off) {
-    static struct {
-        br_uint_32 key[4];
-        pvr_poly_hdr_t hdr;
-    } cache[256]; /* a race draws a few hundred textures; 64 slots kept missing */
+    static br_uint_32 plain_key[5 * 4][4], plain_hdr[5 * 4][8];
     br_uint_32 key[4] = { 0, 0, 0, 0x80000000u | list | (fog << 8) | (depth_off << 9) };
-    unsigned slot;
+    br_uint_32 *held_key, *held;
     pvr_poly_cxt_t cxt;
 
     if (tex != NULL) {
@@ -374,9 +372,13 @@ static void PolyHeader(pvr_poly_hdr_t* hdr, pvr_list_t list, const br_buffer_sto
         key[1] = tex->txr_fmt;
         key[2] = ((br_uint_32)tex->width << 16) | tex->height;
         key[3] |= 0x400 | (filter_linear ? 0x800 : 0);
+        held_key = tex->poly_key;
+        held = tex->poly_hdr;
+    } else {
+        held_key = plain_key[list * 4 + fog * 2 + depth_off];
+        held = plain_hdr[list * 4 + fog * 2 + depth_off];
     }
-    slot = (((key[0] >> 5) ^ key[3] ^ (key[3] >> 8)) * 2654435761u) >> 24;
-    if (memcmp(cache[slot].key, key, sizeof(key)) != 0) {
+    if (held_key[0] != key[0] || held_key[1] != key[1] || held_key[2] != key[2] || held_key[3] != key[3]) {
         if (tex != NULL) {
             pvr_poly_cxt_txr(&cxt, list, tex->txr_fmt, tex->width, tex->height, tex->txr,
                 filter_linear ? PVR_FILTER_BILINEAR : PVR_FILTER_NONE);
@@ -392,10 +394,10 @@ static void PolyHeader(pvr_poly_hdr_t* hdr, pvr_list_t list, const br_buffer_sto
             cxt.depth.comparison = PVR_DEPTHCMP_ALWAYS;
             cxt.depth.write = PVR_DEPTHWRITE_DISABLE;
         }
-        pvr_poly_compile(&cache[slot].hdr, &cxt);
-        memcpy(cache[slot].key, key, sizeof(key));
+        pvr_poly_compile((pvr_poly_hdr_t*)held, &cxt);
+        memcpy(held_key, key, sizeof(key));
     }
-    *hdr = cache[slot].hdr;
+    memcpy(hdr, held, sizeof(*hdr));
 }
 
 /*
@@ -404,9 +406,7 @@ static void PolyHeader(pvr_poly_hdr_t* hdr, pvr_list_t list, const br_buffer_sto
  * Not handled yet: environment-mapped UVs (geometry UVs are used) and
  * clipping to sub-rectangle targets (mirror, map).
  */
-#ifdef CARPOCALYPSE2_DC_LODTEST
-unsigned gDCStat[3]; /* groups, vertices, faces drawn (dc_lodtest.c) */
-#endif
+unsigned gDCStat[3]; /* groups, vertices, faces drawn (dc_lodtest.c, dc_stats.c) */
 
 /*
  * Vertex normals of lit groups, which the compact vertex format has no room for:
@@ -575,14 +575,64 @@ static br_uint_32 LightVertex(const dc_lights* l, const br_int_8* n, br_uint_32 
  * far darker than the 3dfx captures; find out how retail lights it before widening this. */
 #define DC_LIT_MIN_KA 0.5f
 
-void StoredDCRenderGroup(br_geometry_stored* self, br_renderer* renderer, dc_groupinfo* groupinfo) {
+/* What does not change between the groups of a model: the screen mapping, the
+ * user clip planes and which way a front face turns. */
+typedef struct dc_model_view {
+    dc_view view; /* fixed_z: 0, or the parallel camera's depth for the model */
+    float facing;
+    int nplanes;
+    const br_vector4* planes[BR_MAX_CLIP_PLANES];
+} dc_model_view;
+
+static void ModelView(dc_model_view* out, br_renderer* renderer) {
+    const state_cache* cache = &renderer->state.cache;
+    const state_stack* state = renderer->state.current;
+    const br_device_pixelmap* target;
+    int f, parallel;
+
+    /* Screen mapping for the colour target (BRender: +y up, w = -z_view). */
+    target = (state->valid & BR_STATE_OUTPUT) && state->output.colour != NULL ? state->output.colour : renderer->pixelmap;
+    out->view.hw = target->pm_width * 0.5f;
+    out->view.hh = target->pm_height * 0.5f;
+    out->view.cx = target->pm_base_x + out->view.hw;
+    out->view.cy = target->pm_base_y + out->view.hh;
+    out->view.near_w = state->matrix.hither_z > 0.001f ? state->matrix.hither_z : 0.001f;
+    out->view.fixed_z = 0.0f;
+
+    out->nplanes = 0;
+    for (f = 0; f < BR_MAX_CLIP_PLANES; f++) {
+        if (state->clip[f].type == BRT_PLANE) {
+            out->planes[out->nplanes++] = &state->clip[f].plane;
+        }
+    }
+
+    /* Back-face test in homogeneous screen space, valid for vertices behind the
+     * eye too. The sign flips when the transform mirrors the model. */
+    out->facing = Det3(cache->model.mvp.m[0][0], cache->model.mvp.m[0][1], cache->model.mvp.m[0][3],
+        cache->model.mvp.m[1][0], cache->model.mvp.m[1][1], cache->model.mvp.m[1][3],
+        cache->model.mvp.m[2][0], cache->model.mvp.m[2][1], cache->model.mvp.m[2][3]);
+    /* A parallel camera (menus, 2D panels) leaves w out of the axes, which made
+     * the determinant 0 and dropped every one-sided face: take z for w there,
+     * negated because z grows towards the eye where w grows away from it. */
+    parallel = cache->model.mvp.m[0][3] == 0.0f && cache->model.mvp.m[1][3] == 0.0f && cache->model.mvp.m[2][3] == 0.0f;
+    if (parallel) {
+        out->facing = -Det3(cache->model.mvp.m[0][0], cache->model.mvp.m[0][1], cache->model.mvp.m[0][2],
+            cache->model.mvp.m[1][0], cache->model.mvp.m[1][1], cache->model.mvp.m[1][2],
+            cache->model.mvp.m[2][0], cache->model.mvp.m[2][1], cache->model.mvp.m[2][2]);
+        /* and w is 1 everywhere, which leaves the PVR no depth to order them by:
+         * one depth per model from its origin (z -1..1, larger is nearer). */
+        out->view.fixed_z = 2.0f + cache->model.mvp.m[3][2];
+    }
+}
+
+static void StoredDCRenderGroup(br_geometry_stored* self, br_renderer* renderer, dc_groupinfo* groupinfo,
+    const dc_model_view* shared) {
     state_cache* cache = &renderer->state.cache;
     state_stack* state = renderer->state.current;
     HVIDEO hVideo = &renderer->pixelmap->screen->asFront.video;
     struct v11group* group = groupinfo->group;
     struct v11group far_group;
     br_renderer_state_stored* stored = groupinfo->stored;
-    br_device_pixelmap* target;
     shader_data_model model; /* only what FillModelTexture writes is used */
     br_buffer_stored* tex;
     br_boolean filter_linear, palette_dirty, blended, keyed, depth_off, one_sided, prelit;
@@ -605,13 +655,17 @@ void StoredDCRenderGroup(br_geometry_stored* self, br_renderer* renderer, dc_gro
     size_t room, tri_bytes;
     int tri_max;
     float facing;
-    const br_vector4* planes[BR_MAX_CLIP_PLANES];
-    int nplanes;
+    const br_vector4* const* planes = shared->planes;
+    int nplanes = shared->nplanes;
     int f;
     const br_int_8* normals = NULL;
     dc_lights lights;
+    float boost = gDCDepthBoost;
 
-    (void)self;
+    /* skid marks lie on the track: a little nearer, or they flicker against it */
+    if (self->model->flags & 0x2000) { /* DC_MODF_SKID */
+        boost *= 1.01f;
+    }
     /* A far column (brucetrk.c DCFarPrepare): the group's first faces and vertices
      * are those of its far model; unused_0x22 holds their count plus one, nedges the vertices'. */
     if (gDCFar_groups && group->unused_0x22 != 0) {
@@ -623,11 +677,9 @@ void StoredDCRenderGroup(br_geometry_stored* self, br_renderer* renderer, dc_gro
     if (group->nfaces == 0 || group->nvertices == 0) {
         return;
     }
-#ifdef CARPOCALYPSE2_DC_LODTEST
     gDCStat[0]++;
     gDCStat[1] += group->nvertices;
     gDCStat[2] += group->nfaces;
-#endif
 
     /* Material, as commonrend/modelrender.c sets it up. The caller has run
      * StateDCUpdateModel(): the groups of a model share it. */
@@ -748,20 +800,11 @@ void StoredDCRenderGroup(br_geometry_stored* self, br_renderer* renderer, dc_gro
         mtv = surf->map_transform.m[2][1];
     }
 
-    /* Screen mapping for the colour target (BRender: +y up, w = -z_view). */
-    target = (state->valid & BR_STATE_OUTPUT) && state->output.colour != NULL ? state->output.colour : renderer->pixelmap;
-    view.hw = target->pm_width * 0.5f;
-    view.hh = target->pm_height * 0.5f;
-    view.cx = target->pm_base_x + view.hw;
-    view.cy = target->pm_base_y + view.hh;
-    view.near_w = state->matrix.hither_z > 0.001f ? state->matrix.hither_z : 0.001f;
-    view.fixed_z = state->surface.force_front ? DC_Z_FRONT : state->surface.force_back ? DC_Z_BACK : 0.0f;
-
-    nplanes = 0;
-    for (f = 0; f < BR_MAX_CLIP_PLANES; f++) {
-        if (state->clip[f].type == BRT_PLANE) {
-            planes[nplanes++] = &state->clip[f].plane;
-        }
+    view = shared->view;
+    if (state->surface.force_front) {
+        view.fixed_z = DC_Z_FRONT;
+    } else if (state->surface.force_back) {
+        view.fixed_z = DC_Z_BACK;
     }
 
     /* Worst case of one triangle: clipped into a 4-vertex strip, and each user
@@ -789,37 +832,20 @@ void StoredDCRenderGroup(br_geometry_stored* self, br_renderer* renderer, dc_gro
     out = (pvr_vertex_t*)(base + sizeof(pvr_poly_hdr_t));
     end = out + (room - sizeof(pvr_poly_hdr_t)) / sizeof(pvr_vertex_t);
 
-    /* Back-face test in homogeneous screen space, valid for vertices behind the
-     * eye too. The sign flips when the transform mirrors the model. */
-    facing = Det3(cache->model.mvp.m[0][0], cache->model.mvp.m[0][1], cache->model.mvp.m[0][3],
-        cache->model.mvp.m[1][0], cache->model.mvp.m[1][1], cache->model.mvp.m[1][3],
-        cache->model.mvp.m[2][0], cache->model.mvp.m[2][1], cache->model.mvp.m[2][3]);
-    /* A parallel camera (menus, 2D panels) leaves w out of the axes, which made
-     * the determinant 0 and dropped every one-sided face: take z for w there,
-     * negated because z grows towards the eye where w grows away from it. */
-    if (cache->model.mvp.m[0][3] == 0.0f && cache->model.mvp.m[1][3] == 0.0f && cache->model.mvp.m[2][3] == 0.0f) {
-        facing = -Det3(cache->model.mvp.m[0][0], cache->model.mvp.m[0][1], cache->model.mvp.m[0][2],
-            cache->model.mvp.m[1][0], cache->model.mvp.m[1][1], cache->model.mvp.m[1][2],
-            cache->model.mvp.m[2][0], cache->model.mvp.m[2][1], cache->model.mvp.m[2][2]);
-        /* and w is 1 everywhere, which leaves the PVR no depth to order them by:
-         * one depth per model from its origin (z -1..1, larger is nearer). */
-        if (view.fixed_z <= 0.0f) {
-            view.fixed_z = 2.0f + cache->model.mvp.m[3][2];
-        }
-    }
+    facing = shared->facing;
 
     clip = (br_vector4*)work;
-    if (gDCDepthBoost != 1.0f) {
+    if (boost != 1.0f) {
         /* the whole clip vector scaled: same place on screen, 1/w larger */
         br_matrix4 mvp = cache->model.mvp;
         int i, j;
 
         for (i = 0; i < 4; i++) {
             for (j = 0; j < 4; j++) {
-                mvp.m[i][j] /= gDCDepthBoost;
+                mvp.m[i][j] /= boost;
             }
         }
-        view.near_w /= gDCDepthBoost;
+        view.near_w /= boost;
         DCTransformVertices(&mvp, group->vertices, group->nvertices, clip);
     } else {
         DCTransformVertices(&cache->model.mvp, group->vertices, group->nvertices, clip);
@@ -833,7 +859,7 @@ void StoredDCRenderGroup(br_geometry_stored* self, br_renderer* renderer, dc_gro
         /* nothing beyond the yon: the PVR has no far plane of its own */
         if (view.fixed_z <= 0.0f && !depth_off && state->matrix.yon_z > 0.0f) {
             p.min_invw = 1.0f
-                / (state->matrix.yon_z / gDCDepthBoost * (gDCWorldPass && list == PVR_LIST_TR_POLY ? DC_BLEND_YON : 1.0f));
+                / (state->matrix.yon_z / boost * (gDCWorldPass && list == PVR_LIST_TR_POLY ? DC_BLEND_YON : 1.0f));
         }
 
         proj = (pvr_vertex_t*)(((uintptr_t)(clip + group->nvertices) + 31) & ~(uintptr_t)31);
@@ -980,9 +1006,11 @@ static struct br_tv_template* BR_CMETHOD_DECL(br_geometry_stored_dc, templateQue
  * their vertices are transformed. */
 static void RenderGroups(br_geometry_stored* self, br_renderer* renderer,
     struct br_renderer_state_stored* default_state, const br_bounds3_f* bounds) {
+    dc_model_view shared;
     int i;
 
     StateDCUpdateModel(&renderer->state.cache, &renderer->state.current->matrix);
+    ModelView(&shared, renderer);
     for (i = 0; i < self->model->ngroups; ++i) {
         dc_groupinfo groupinfo;
 
@@ -999,7 +1027,7 @@ static void RenderGroups(br_geometry_stored* self, br_renderer* renderer,
             __builtin_prefetch(&next->state.prim);
             __builtin_prefetch(&next->state.prim.colour_map);
         }
-        StoredDCRenderGroup(self, renderer, &groupinfo);
+        StoredDCRenderGroup(self, renderer, &groupinfo, &shared);
     }
     renderer->frame_stats.model_count++;
 }

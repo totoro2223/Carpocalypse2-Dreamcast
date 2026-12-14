@@ -47,7 +47,8 @@ static void Draw(int pSelected) {
         if (i == 0) {
             snprintf(line, sizeof(line), "%c Menu principal", i == pSelected ? '>' : ' ');
         } else {
-            snprintf(line, sizeof(line), "%c %2d %.37s", i == pSelected ? '>' : ' ', i, gRace_list[i - 1].name);
+            snprintf(line, sizeof(line), "%c %2d %.26s (%.12s)", i == pSelected ? '>' : ' ', i, gRace_list[i - 1].name,
+                gRace_list[i - 1].file_name);
         }
         Text(3 + i - first, line);
     }

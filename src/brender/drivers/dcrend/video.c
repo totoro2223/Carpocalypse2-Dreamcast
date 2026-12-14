@@ -231,7 +231,10 @@ static void FillKey(br_uint_16* p, int n) {
 /* The first 3D scene of a frame makes its rectangle of the 2D back buffer
  * transparent, so the scene shows through and whatever the game draws on top
  * afterwards (HUD) stays visible. */
+static HVIDEO gHudVideo;
+
 void DCVideoSceneBegin(HVIDEO hVideo, int x, int y, int w, int h) {
+    gHudVideo = hVideo;
     FrameBegin(hVideo);
     if (hVideo->sceneCount++ == 0 && !hVideo->hudSkip && hVideo->lockedPixels != NULL
         && hVideo->pm_type == BR_PMT_RGB_565) {
@@ -517,6 +520,7 @@ typedef struct {
     int used; /* the 2D refresh that last drew it */
     pvr_ptr_t txr;
     pvr_poly_hdr_t hdr[2]; /* [over] */
+    short next; /* the next texture of the same key bucket, or -1 */
 } hud_txr;
 typedef struct {
     short txr, x, y, w, h, over; /* txr -1: a solid fill; -2: a line, w/h its dx/dy */
@@ -526,6 +530,7 @@ static struct hud_memory {
     br_uint_16 scratch[64 * 64]; /* a glyph or a turned map, until its texture is loaded */
     hud_txr txr[HUD_TXRS];
     hud_quad quad[HUD_QUADS];
+    short bucket[256]; /* first texture of each bucket of keys, or -1 */
 }* gHud;
 #define gHudTxr (gHud->txr)
 #define gHudQuad (gHud->quad)
@@ -534,26 +539,44 @@ static int gHudTxrs, gHudQuads, gHudStale, gHudRefresh;
 /* 64x64 pixels to build a sprite in, or NULL: then the CPU draws it */
 br_uint_16* DCHudScratch(void) {
     if (gHud == NULL && gDCRaceFrame) {
-        gHud = memalign(32, sizeof(*gHud));
+        if ((gHud = memalign(32, sizeof(*gHud))) != NULL) {
+            memset(gHud->bucket, 0xff, sizeof(gHud->bucket));
+        }
     }
     return gHud != NULL ? gHud->scratch : NULL;
 }
 
-static int HudTexture(const void* key, const br_uint_16* src, int stride, int w, int h) {
-    static br_uint_16 line[512] __attribute__((aligned(32)));
-    pvr_poly_cxt_t cxt;
+static br_uint_32 HudSum(const br_uint_16* src, int stride, int w, int h) {
     br_uint_32 sum = (br_uint_32)w << 16 | h;
-    int i, x, y, over, spare = -1, tw = 16, th = 8;
+    int x, y;
 
-    if (w > 512 || h > 256) {
-        return -1;
-    }
     for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            sum = (sum << 5 | sum >> 27) ^ src[y * stride + x];
+        const br_uint_16* row = src + y * stride;
+
+        x = 0;
+        if (!((uintptr_t)row & 3)) { /* two pixels a step; any change shows in the sum */
+            for (; x + 2 <= w; x += 2) {
+                sum = (sum << 5 | sum >> 27) ^ *(const br_uint_32*)(row + x);
+            }
+        }
+        for (; x < w; x++) {
+            sum = (sum << 5 | sum >> 27) ^ row[x];
         }
     }
-    for (i = 0; i < gHudTxrs; i++) {
+    return sum;
+}
+
+static int HudBucket(const void* key) {
+    return (int)(((uintptr_t)key >> 3 ^ (uintptr_t)key >> 11) & 255);
+}
+
+/* The texture already loaded with these pixels, or -1; then *spare is one of the
+ * same source that can be loaded over, or -1. */
+static int HudFind(const void* key, br_uint_32 sum, int w, int h, int* spare) {
+    int i;
+
+    *spare = -1;
+    for (i = gHud->bucket[HudBucket(key)]; i >= 0; i = gHudTxr[i].next) {
         if (gHudTxr[i].key != key) {
             continue;
         }
@@ -563,9 +586,24 @@ static int HudTexture(const void* key, const br_uint_16* src, int stride, int w,
         }
         /* same source, other pixels: load over it, unless already drawn now */
         if (gHudTxr[i].used != gHudRefresh && gHudTxr[i].tw >= w && gHudTxr[i].th >= h) {
-            spare = i;
+            *spare = i;
         }
     }
+    return -1;
+}
+
+static int HudTexture(const void* key, br_uint_32 sum, const br_uint_16* src, int stride, int w, int h) {
+    static br_uint_16 line[512] __attribute__((aligned(32)));
+    pvr_poly_cxt_t cxt;
+    int i, x, y, over, spare, tw = 16, th = 8, bucket;
+
+    if (w > 512 || h > 256) {
+        return -1;
+    }
+    if ((i = HudFind(key, sum, w, h, &spare)) >= 0) {
+        return i;
+    }
+    bucket = HudBucket(key);
     if (spare >= 0) {
         i = spare;
     } else {
@@ -585,6 +623,8 @@ static int HudTexture(const void* key, const br_uint_16* src, int stride, int w,
         }
         gHudTxr[i].tw = tw;
         gHudTxr[i].th = th;
+        gHudTxr[i].next = gHud->bucket[bucket];
+        gHud->bucket[bucket] = (short)i;
         for (over = 0; over < 2; over++) {
             pvr_poly_cxt_txr(&cxt, PVR_LIST_TR_POLY, PVR_TXRFMT_ARGB1555 | PVR_TXRFMT_NONTWIDDLED, tw, th, gHudTxr[i].txr, PVR_FILTER_NONE);
             cxt.depth.comparison = over ? PVR_DEPTHCMP_ALWAYS : PVR_DEPTHCMP_GEQUAL;
@@ -594,8 +634,20 @@ static int HudTexture(const void* key, const br_uint_16* src, int stride, int w,
     }
     for (y = 0; y < h; y++) {
         memset(line, 0, gHudTxr[i].tw * 2);
-        for (x = 0; x < w; x++) {
-            br_uint_16 p = src[y * stride + x];
+        const br_uint_16* row = src + y * stride;
+
+        x = 0;
+        if (!((uintptr_t)row & 3)) { /* two pixels a step, no branches */
+            for (; x + 2 <= w; x += 2) {
+                const br_uint_32 v = *(const br_uint_32*)(row + x);
+                const br_uint_32 c = ((v >> 1) & 0x7fe07fe0u) | (v & 0x001f001fu);
+                const br_uint_32 a0 = (v & 0xffffu) != 0 ? 0x8000u : 0, a1 = (v >> 16) != 0 ? 0x80000000u : 0;
+
+                *(br_uint_32*)(line + x) = c | a0 | a1;
+            }
+        }
+        for (; x < w; x++) {
+            br_uint_16 p = row[x];
 
             if (p != 0) {
                 line[x] = 0x8000 | ((p >> 1) & 0x7fe0) | (p & 0x1f);
@@ -649,7 +701,7 @@ static int HudImage(const void* key, const br_uint_16* dst, const br_uint_16* sr
     if (q < 0) {
         return result;
     }
-    if ((t = HudTexture(key, src, stride, w, h)) < 0) {
+    if ((t = HudTexture(key, HudSum(src, stride, w, h), src, stride, w, h)) < 0) {
         return 0;
     }
     gHudQuad[q].txr = t;
@@ -663,22 +715,43 @@ int DCHudSprite(const br_uint_16* dst, const br_uint_16* src, int stride, int w,
     return HudImage(src, dst, src, stride, w, h, over);
 }
 
-/* BRender's 1 bit glyphs (pmmem.c copyBits), on the top layer */
+/* BRender's 1 bit glyphs (pmmem.c copyBits), on the top layer. A texture per
+ * glyph and colour, found from the glyph's own bytes: turning it into pixels
+ * again for every letter drawn was most of the cost of the HUD's text. */
 static int HudBits(void* dst, const br_uint_8* bits, int stride, int bit, int w, int h, br_uint_32 colour) {
+    const void* key = (const void*)((uintptr_t)bits ^ (colour << 16));
+    br_uint_32 sum = colour << 16 ^ bit;
     br_uint_16* pixels;
-    int x, y;
+    int x, y, t, q, result, spare;
 
     if (!gDCRaceFrame || colour == 0 || w <= 0 || w > 48 || h <= 0 || h > 48 || (pixels = DCHudScratch()) == NULL) {
         return 0;
     }
+    q = HudQuad(dst, w, h, &result);
+    if (q < 0) {
+        return result;
+    }
     for (y = 0; y < h; y++) {
-        for (x = 0; x < w; x++) {
-            int b = bit + x;
-            pixels[y * w + x] = (bits[y * stride + (b >> 3)] & (0x80 >> (b & 7))) ? colour : 0;
+        for (x = bit >> 3; x <= (bit + w - 1) >> 3; x++) {
+            sum = (sum << 5 | sum >> 27) ^ bits[y * stride + x];
         }
     }
-    /* a texture per glyph and colour */
-    return HudImage((const void*)((uintptr_t)bits ^ (colour << 16)), dst, pixels, w, w, h, 1);
+    if ((t = HudFind(key, sum, w, h, &spare)) < 0) {
+        for (y = 0; y < h; y++) {
+            for (x = 0; x < w; x++) {
+                int b = bit + x;
+                pixels[y * w + x] = (bits[y * stride + (b >> 3)] & (0x80 >> (b & 7))) ? colour : 0;
+            }
+        }
+        if ((t = HudTexture(key, sum, pixels, w, w, h)) < 0) {
+            return 0;
+        }
+    }
+    gHudQuad[q].txr = t;
+    gHudQuad[q].over = 1;
+    gHudQuad[q].argb = 0xffffffff;
+    gHudQuads++;
+    return 1;
 }
 
 /* An opaque rectangle, on the lower layer so what the CPU still draws stays on
@@ -744,6 +817,97 @@ static int HudLine(void* dst, int dx, int dy, br_uint_32 colour) {
     return 1;
 }
 
+/* The 3D HUD (statbars, text glyphs: about 1.1 ms) is drawn only on the frames that refresh the 2D
+ * layer; on the others the polygons it added to each list are sent again, as they were. */
+#define HUD_REPLAY_MAX (24 * 1024)
+static struct {
+    uint8_t* data;
+    size_t size;
+} gReplay[PVR_LIST_PT_POLY + 1];
+static const uint8_t* gReplayFrom[PVR_LIST_PT_POLY + 1];
+static size_t gReplayUsed[PVR_LIST_PT_POLY + 1];
+static int gReplayValid;
+
+/* the lists the renderer set a buffer for */
+static int HudListUsed(int l) {
+    size_t i;
+
+    for (i = 0; i < BR_ASIZE(gLists); i++) {
+        if ((int)gLists[i].list == l) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 1: this frame is a repeat and the scene was sent from the kept lists: do not draw it */
+int DCHudSceneBegin(void) {
+    HVIDEO v = gHudVideo;
+    int l;
+
+    if (v == NULL || !gDCRaceFrame) {
+        return 0;
+    }
+    if (gDCHudHidden && gReplayValid) {
+        for (l = 0; l <= PVR_LIST_PT_POLY; l++) {
+            void* dst;
+
+            if (!HudListUsed(l) || gReplay[l].size == 0) {
+                continue;
+            }
+            if ((dst = DCVideoListReserve(v, (pvr_list_t)l, gReplay[l].size)) == NULL) {
+                continue;
+            }
+            memcpy(dst, gReplay[l].data, gReplay[l].size);
+            DCVideoListCommit(v, (pvr_list_t)l, gReplay[l].size);
+        }
+        return 1;
+    }
+    if (!gDCHudHidden) {
+        FrameBegin(v);
+        for (l = 0; l <= PVR_LIST_PT_POLY; l++) {
+            if (!HudListUsed(l)) {
+                continue;
+            }
+            gReplayFrom[l] = pvr_vertbuf_tail((pvr_list_t)l);
+            gReplayUsed[l] = v->listUsed[l];
+        }
+        gReplayValid = -1; /* recording */
+    }
+    return 0;
+}
+
+void DCHudSceneEnd(void) {
+    HVIDEO v = gHudVideo;
+    int l;
+
+    if (gReplayValid != -1 || v == NULL) {
+        return;
+    }
+    gReplayValid = 1;
+    for (l = 0; l <= PVR_LIST_PT_POLY; l++) {
+        size_t n;
+
+        if (!HudListUsed(l)) {
+            continue;
+        }
+        n = v->listUsed[l] - gReplayUsed[l];
+
+        if (n > HUD_REPLAY_MAX) {
+            gReplayValid = 0;
+            return;
+        }
+        if (n != 0 && gReplay[l].data == NULL && (gReplay[l].data = memalign(32, HUD_REPLAY_MAX)) == NULL) {
+            gReplayValid = 0;
+            return;
+        }
+        gReplay[l].size = n;
+        if (n != 0) {
+            memcpy(gReplay[l].data, gReplayFrom[l], n);
+        }
+    }
+}
+
 /* Sends the kept quads; refreshed says the game drew its 2D in this frame. */
 static void HudPresent(HVIDEO hVideo, int refreshed) {
     int i, j;
@@ -758,6 +922,14 @@ static void HudPresent(HVIDEO hVideo, int refreshed) {
         was_racing = gDCRaceFrame;
     }
     if (!gDCRaceFrame) {
+        int l;
+
+        for (l = 0; l <= PVR_LIST_PT_POLY; l++) {
+            free(gReplay[l].data);
+            gReplay[l].data = NULL;
+            gReplay[l].size = 0;
+        }
+        gReplayValid = 0;
         while (gHudTxrs > 0) {
             pvr_mem_free(gHudTxr[--gHudTxrs].txr);
         }

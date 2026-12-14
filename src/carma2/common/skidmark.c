@@ -1100,6 +1100,9 @@ void C2_NAKED C2_HOOK_FASTCALL InitSkids(void) {
         square->faces[1].vertices[2] = 3;
         square->faces[1].smoothing = 1;
         square->flags |= BR_MODF_KEEP_ORIGINAL;
+#ifdef __DREAMCAST__
+        square->flags |= 0x2000; /* DC_MODF_SKID (gstored.c): drawn a little nearer */
+#endif
         BrModelAdd(square);
         gSkids[skid].actor->model = square;
     }

@@ -181,6 +181,11 @@ void DCFogTuneInput(void) {
     if (pressed & CONT_Y) {
         DCFogTuneEdit(1, 0, 0, 0, 1.0f);
     }
+    if ((pressed & CONT_B) && !(b & CONT_A)) { /* A+B is the waste-all cheat */
+        extern int gDCMeterOn; /* dc_stats.c */
+
+        gDCMeterOn = !gDCMeterOn;
+    }
     if ((pressed & CONT_X) && !(b & (CONT_A | CONT_B))) {
         DCFogTuneEdit(0, 0, 0, 1, 1.0f);
     }

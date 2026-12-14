@@ -31,6 +31,11 @@ typedef struct br_buffer_stored {
     struct br_device_clut* palette_pointer;
 
     struct br_tv_template* templates;
+
+    /* the last polygon header built for this texture and what it was built
+     * from (gstored.c PolyHeader) */
+    br_uint_32 poly_key[4];
+    br_uint_32 poly_hdr[8];
 } br_buffer_stored;
 
 #endif
