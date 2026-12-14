@@ -41,7 +41,14 @@ static kthread_t* gMain;
     void __real_##name params;              \
     void __wrap_##name params { TIMED(kind, __real_##name args); }
 
-WRAP(SEEK, off_t, fs_seek, (file_t f, off_t o, int w), (f, o, w))
+off_t DCCachedSeek(file_t f, off_t o, int w); /* dc_cdcache.c */
+ssize_t DCCachedRead(file_t f, void* buf, size_t n);
+off_t __wrap_fs_seek(file_t f, off_t o, int w) {
+    off_t r;
+
+    TIMED(SEEK, r = DCCachedSeek(f, o, w));
+    return r;
+}
 WRAP(MODEL_FILE, unsigned long, BrModelLoadMany, (char* f, void** p, unsigned short n), (f, p, n))
 WRAP(ACTOR_FILE, unsigned long, BrActorLoadMany, (char* f, void** p, unsigned short n), (f, p, n))
 WRAP(MATERIAL_FILE, unsigned long, BrMaterialLoadMany, (char* f, void** p, unsigned short n), (f, p, n))
@@ -79,7 +86,7 @@ ssize_t __real_fs_read(file_t f, void* buf, size_t n);
 ssize_t __wrap_fs_read(file_t f, void* buf, size_t n) {
     ssize_t r;
 
-    TIMED(READ, r = __real_fs_read(f, buf, n));
+    TIMED(READ, r = DCCachedRead(f, buf, n));
     if (r > 0 && thd_get_current() == gMain) {
         gKbytes += (r + 512) / 1024;
     }
@@ -102,6 +109,7 @@ void DCLoadTimeReport(void) {
         gCalls[i] = 0;
     }
     putchar('\n');
+    { extern void DCCacheReport(void); static int n; if (++n == 80) DCCacheReport(); }
     gKbytes = 0;
     gLast = now;
 }

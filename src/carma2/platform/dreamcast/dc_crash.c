@@ -150,6 +150,7 @@ void __wrap_arch_exit_handler(int pCode) {
 
 file_t __real_fs_open(const char* pPath, int pMode);
 int DCDiscMissing(const char* pPath); /* dc_disc.c */
+void DCCacheOpen(file_t pFile, const char* pPath);
 
 file_t __wrap_fs_open(const char* pPath, int pMode) {
     unsigned i;
@@ -166,7 +167,14 @@ file_t __wrap_fs_open(const char* pPath, int pMode) {
         errno = ENOENT;
         return -1;
     }
-    return __real_fs_open(pPath, pMode);
+    {
+        file_t file = __real_fs_open(pPath, pMode);
+
+        if (file >= 0 && (pMode & O_MODE_MASK) == O_RDONLY) {
+            DCCacheOpen(file, pPath); /* dc_cdcache.c */
+        }
+        return file;
+    }
 }
 
 void DCCrashFatal(const char* pMessage) {

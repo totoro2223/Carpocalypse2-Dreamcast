@@ -106,6 +106,7 @@ elseif(CARPOCALYPSE2_PLATFORM_DREAMCAST)
         dreamcast/dc_options.c
         dreamcast/dc_crash.c
         dreamcast/dc_disc.c
+        dreamcast/dc_cdcache.c
         dreamcast/dc_select.c
         dreamcast/dc_audio.c
         dreamcast/dc_music.c
@@ -119,12 +120,12 @@ elseif(CARPOCALYPSE2_PLATFORM_DREAMCAST)
     set_source_files_properties(dreamcast/kos/fs_iso9660.c PROPERTIES
         COMPILE_OPTIONS "-std=gnu11;-w" COMPILE_DEFINITIONS TRX_ISO_USE_DMA=1)
     # every way the game can end goes through dc_crash.c
-    foreach(symbol arch_panic arch_abort abort arch_exit_handler fs_open)
+    foreach(symbol arch_panic arch_abort abort arch_exit_handler fs_open fs_read fs_seek fs_tell fs_close)
         target_link_options(c2_platform PUBLIC "-Wl,--wrap=${symbol}")
     endforeach()
     if(CARPOCALYPSE2_DC_LOADTIME)
         target_sources(c2_platform PRIVATE dreamcast/dc_loadtime.c)
-        foreach(symbol fs_seek fs_read BrModelLoadMany BrActorLoadMany BrMaterialLoadMany
+        foreach(symbol BrModelLoadMany BrActorLoadMany BrMaterialLoadMany
                 BrPixelmapLoadMany DRLdImg BrModelUpdate BrMapUpdate BufferStoredDCCompressTexture
                 ReadPedSpecs ExtractColumns FinishUpLoadingPeds BrActorToBounds SaveShadeTables DoGridPosition SetInitialPositions
                 InitRaceHeadups InstantDepthChange ToggleSkyQuietly ToggleDepthCueingQuietly SpawnPedsOnFace SmashFaceMustBeUpdateable BrModelFind
