@@ -22,6 +22,8 @@ int main(int argc, char* argv[]) {
     fs_chdir("/cd");
     void DCDiscList(void); /* dc_disc.c */
     DCDiscList();
+    void DCCacheInit(void); /* dc_cdcache.c */
+    DCCacheInit();
     GameMain(0, NULL);
     return 0;
 }

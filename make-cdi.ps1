@@ -2,7 +2,7 @@
 # The first run compresses the textures into build-dc\disc (a few minutes); later runs reuse them.
 # -Iso builds build-dc\carma2-dma.iso instead: a single-session image for a console
 # running DreamShell's loader (SD card, IDE or serial adapter), as TRX does it.
-param([string]$Game = 'G:\Carmageddon 2 Carpocalypse Now', [string]$Sdk = 'G:\DreamSDK', [switch]$Iso, [string]$Build = 'build-dc', [string]$Pvs = '.*')
+param([string]$Game = 'G:\Carmageddon 2 Carpocalypse Now', [string]$Sdk = 'G:\DreamSDK', [switch]$Iso, [switch]$Deflate, [switch]$Bundle, [switch]$BundleTif, [string]$Build = 'build-dc', [string]$Pvs = '.*')
 $ErrorActionPreference = 'Stop'
 $dc = "$Sdk\opt\toolchains\dc"
 # the first python on the path that has Pillow (the SDK's own, often ahead, does not)
@@ -141,13 +141,28 @@ try {
         if (-not $python -or $LASTEXITCODE) { Write-Warning "Python with Pillow not found or failed: $script left no loading pictures" }
     }
 
-    $data = $staged -replace '\\', '/'
+    # what goes on the disc is the staged DATA deflated block by block (dcz.py; read by dc_cdcache.c)
+    $dataDir = $staged
+    $discData = 'DATA'
+    $loadBin = @()
+    if ($python -and ($Deflate -or $Bundle -or $BundleTif)) { # off: in Flycast neither shortens a load (docs/dc-load-times.md)
+        $dataDir = "$PWD\disc\DATAZ"
+        $discData = 'DATAZ'
+        $dcz = @($staged, $dataDir); if (-not $Deflate) { $dcz += '--plain' }
+        & $python -I "$PSScriptRoot/tools/dreamcast/dcz.py" @dcz
+        if ($LASTEXITCODE) { throw 'dcz.py failed' }
+        # the small files a load opens, in one (bundle.py; read by dc_cdcache.c)
+        if ($Bundle -or $BundleTif) { $only = @(); if (-not $Bundle) { $only = @('.tif') } # -BundleTif: just the loose pictures
+        & $python -I "$PSScriptRoot/tools/dreamcast/bundle.py" $dataDir "$PSScriptRoot\tools\dreamcast\bootorder.txt" "$PWD\disc\LOAD.BIN" @only
+        if ($LASTEXITCODE) { throw 'bundle.py failed' }; $loadBin = @("LOAD.BIN=$PWD/disc/LOAD.BIN") }
+    }
+    $data = $dataDir -replace '\\', '/'
     $tracks = "$PWD\disc\MUSIC" -replace '\\', '/'
     $screens = "$PWD\disc\SCREENS" -replace '\\', '/'
     # What the disc holds, so the game does not search it for what it does not (dc_disc.c).
     $root = "$PWD\disc"
     $names = @(Get-ChildItem disc\DATA, disc\MUSIC, disc\SCREENS -Recurse | ForEach-Object { $_.FullName.Substring($root.Length + 1) -replace '\\', '/' })
-    [IO.File]::WriteAllText("$root\FILES.LST", (($names + 'DATA', 'MUSIC', 'SCREENS', '1ST_READ.BIN', 'FILES.LST') -join "`n") + "`n")
+    [IO.File]::WriteAllText("$root\FILES.LST", (($names + 'DATA', 'MUSIC', 'SCREENS', '1ST_READ.BIN', 'FILES.LST') + @($loadBin -replace '=.*', '') -join "`n") + "`n")
     # a CDI's data is its second session, so its extents carry that offset (-C)
     $session = if ($Iso) { @() } else { @('-C', '0,11702') }
     $image = if ($Iso) { 'carma2-dma.iso' } else { 'carpocalypse2.iso' }
@@ -155,8 +170,8 @@ try {
     # (bootorder.txt, from a log of the files opened), so a drive need not seek.
     $order = @(Get-Content "$PSScriptRoot\tools\dreamcast\bootorder.txt")
     $root = "$PWD/disc" -replace '\\', '/'
-    Set-Content -Encoding Ascii sort.txt (0..($order.Count - 1) | ForEach-Object { "$root/$($order[$_]) $($order.Count - $_)" })
-    Invoke-Tool "$Sdk\usr\bin\mkisofs.exe" -quiet @session -sort sort.txt -V CARMA2 -G IP.BIN -r -J -l -graft-points -o $image 1ST_READ.BIN=1ST_READ.BIN "DATA=$data" "MUSIC=$tracks" "SCREENS=$screens" "FILES.LST=$PWD/disc/FILES.LST"
+    Set-Content -Encoding Ascii sort.txt (0..($order.Count - 1) | ForEach-Object { "$root/$($order[$_] -replace '^DATA/', ($discData + '/')) $($order.Count - $_)" })
+    Invoke-Tool "$Sdk\usr\bin\mkisofs.exe" -quiet @session -sort sort.txt -V CARMA2 -G IP.BIN -r -J -l -graft-points -o $image 1ST_READ.BIN=1ST_READ.BIN "DATA=$data" "MUSIC=$tracks" "SCREENS=$screens" "FILES.LST=$PWD/disc/FILES.LST" @loadBin
     if (-not $Iso) {
         Invoke-Tool "$Sdk\usr\bin\cdi4dc.exe" $image carpocalypse2.cdi | Out-Null
         Remove-Item $image

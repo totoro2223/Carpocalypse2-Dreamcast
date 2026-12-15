@@ -333,8 +333,9 @@ static int DCFarPrepare(br_model* pNear, br_model* pFar) {
         fmt_vertex* vertices;
         br_colour* colours = NULL;
         int per_vertex = gp->vertex_colours != NULL && gp->vertex_colours != gDCWhite_vertex_colours;
-        size_t size = gp->nfaces * sizeof(v11face) + gp->nvertices * (sizeof(fmt_vertex) + sizeof(br_uint_16) + sizeof(br_colour));
+        size_t size = gp->nfaces * sizeof(v11face) + gp->nvertices * (sizeof(fmt_vertex) + sizeof(br_uint_16) + sizeof(br_colour)) + gp->nfaces + 4;
         br_uint_8* scratch;
+        br_uint_8* far_flag;
 
         if (gp->nfaces == 0) {
             continue;
@@ -350,15 +351,32 @@ static int DCFarPrepare(br_model* pNear, br_model* pFar) {
         if (per_vertex) {
             colours = (br_colour*)(((uintptr_t)(remap + gp->nvertices) + 3) & ~(uintptr_t)3);
         }
+        far_flag = (br_uint_8*)(per_vertex ? (void*)(colours + gp->nvertices) : (void*)(remap + gp->nvertices));
+        for (f = 0; f < gp->nfaces; f++) { /* one search per face, not one per part */
+            tFar_key key;
+            int lo = 0, hi = nkeys - 1, found = 0;
+
+            DCFarKey(&key, gp->vertices, &gp->faces[f]);
+            while (lo <= hi) {
+                const int mid = (lo + hi) >> 1;
+                const int c = memcmp(&key, &keys[mid], sizeof(tFar_key));
+
+                if (c == 0) {
+                    found = 1;
+                    break;
+                }
+                if (c < 0) {
+                    hi = mid - 1;
+                } else {
+                    lo = mid + 1;
+                }
+            }
+            far_flag[f] = (br_uint_8)found;
+        }
         /* faces of the far model first, each part in its old order */
         for (i = 0; i < 2; i++) {
             for (f = 0; f < gp->nfaces; f++) {
-                tFar_key key;
-                int in_far;
-
-                DCFarKey(&key, gp->vertices, &gp->faces[f]);
-                in_far = bsearch(&key, keys, nkeys, sizeof(tFar_key), DCFarKeyCompare) != NULL;
-                if (in_far == (i == 0)) {
+                if (far_flag[f] == (i == 0)) {
                     faces[kept++] = gp->faces[f];
                 }
             }

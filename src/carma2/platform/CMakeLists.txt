@@ -114,13 +114,14 @@ elseif(CARPOCALYPSE2_PLATFORM_DREAMCAST)
         dreamcast/dc_vram.c
     )
     target_link_libraries(c2_platform PRIVATE BRender::Drivers::DCRend)
+    target_link_libraries(c2_platform PRIVATE ZLIB::ZLIB) # dc_cdcache.c inflates the disc's files
     # TRX's copy of KallistiOS' disc driver (reads by DMA, with its fix for the
     # tail of a streamed read), linked whole in place of the library's
     target_sources(c2_platform PRIVATE dreamcast/kos/fs_iso9660.c)
     set_source_files_properties(dreamcast/kos/fs_iso9660.c PROPERTIES
         COMPILE_OPTIONS "-std=gnu11;-w" COMPILE_DEFINITIONS TRX_ISO_USE_DMA=1)
     # every way the game can end goes through dc_crash.c
-    foreach(symbol arch_panic arch_abort abort arch_exit_handler fs_open fs_read fs_seek fs_tell fs_close)
+    foreach(symbol arch_panic arch_abort abort arch_exit_handler fs_open fs_read fs_seek fs_tell fs_close fs_total fs_total64 fs_fstat)
         target_link_options(c2_platform PUBLIC "-Wl,--wrap=${symbol}")
     endforeach()
     if(CARPOCALYPSE2_DC_LOADTIME)
@@ -129,7 +130,9 @@ elseif(CARPOCALYPSE2_PLATFORM_DREAMCAST)
                 BrPixelmapLoadMany DRLdImg BrModelUpdate BrMapUpdate BufferStoredDCCompressTexture
                 ReadPedSpecs ExtractColumns FinishUpLoadingPeds BrActorToBounds SaveShadeTables DoGridPosition SetInitialPositions
                 InitRaceHeadups InstantDepthChange ToggleSkyQuietly ToggleDepthCueingQuietly SpawnPedsOnFace SmashFaceMustBeUpdateable BrModelFind
-                BuildCharacterInstance BrMapFind BrMaterialFind BrMaterialUpdate SetModelCallbacks SetCharacterDirectionAR)
+                BuildCharacterInstance BrMapFind BrMaterialFind BrMaterialUpdate SetModelCallbacks SetCharacterDirectionAR
+                PossibleService DrawLoadingBar MungeTrackModel PossibleTreeSurgery DodgyModelUpdate SmoothificateWorldMaterial BrActorLoad
+                ReadSmashableEnvironment DCPvsLoad LoadAIWorldTrackInfo LoadPerRaceDroneStuff DCFarModelsMerge InitSkids InitPolyPedSystem LoadHeadupImages InitGame)
             target_link_options(c2_platform PUBLIC "-Wl,--wrap=${symbol}")
         endforeach()
     endif()

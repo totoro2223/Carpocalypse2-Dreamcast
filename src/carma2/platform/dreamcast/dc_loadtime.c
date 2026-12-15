@@ -6,9 +6,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
-enum { SEEK, READ, MODEL_FILE, ACTOR_FILE, MATERIAL_FILE, PIXEL_FILE, IMAGE, MODEL_PREP, MAP_UPLOAD, VQ, PEDSPECS, COLUMNS, PEDFINISH, BOUNDS, SHADES, GRID, POSITIONS, HEADUPS, DEPTH, SKY, CUEING, SPAWN, SMASHQ, FIND, CHARINST, MAPFIND, MATFIND, MATUPD, CALLBACKS, CHARDIR, KINDS };
-static const char* const kName[KINDS] = { "seek", "read", "dat", "act", "mat", "pix", "img", "prepmodel", "upload", "vq", "pedspecs", "columns", "pedfinish", "bounds", "shadesave", "grid", "positions", "raceheadups", "depthchange", "sky", "cueing", "spawnpeds", "smashquery", "modelfind", "charinstance", "mapfind", "matfind", "matupdate", "callbacks", "chardir" };
+enum { SEEK, READ, MODEL_FILE, ACTOR_FILE, MATERIAL_FILE, PIXEL_FILE, IMAGE, MODEL_PREP, MAP_UPLOAD, VQ, PEDSPECS, COLUMNS, PEDFINISH, BOUNDS, SHADES, GRID, POSITIONS, HEADUPS, DEPTH, SKY, CUEING, SPAWN, SMASHQ, FIND, CHARINST, MAPFIND, MATFIND, MATUPD, CALLBACKS, CHARDIR, SERVICE, LOADBAR, MUNGE, TREESURG, DODGY, SMOOTHMAT, ACTLOAD, SMASHENV, PVSLOAD, AIWORLD, DRONES, FARMERGE, BOOTSKID, BOOTPED, BOOTHEAD, BOOTGAME, KINDS };
+static const char* const kName[KINDS] = { "seek", "read", "dat", "act", "mat", "pix", "img", "prepmodel", "upload", "vq", "pedspecs", "columns", "pedfinish", "bounds", "shadesave", "grid", "positions", "raceheadups", "depthchange", "sky", "cueing", "spawnpeds", "smashquery", "modelfind", "charinstance", "mapfind", "matfind", "matupdate", "callbacks", "chardir", "service", "loadbar", "munge", "treesurgery", "dodgyupdate", "smoothmat", "actload", "smashenv", "pvsload", "aiworld", "drones", "farmerge", "initskids", "initpeds", "headupimgs", "initgame" };
 
+static char gText[24 * 1024];
+static size_t gText_len;
 static uint64_t gSelf[KINDS], gChildren, gLast;
 static unsigned gCalls[KINDS], gKbytes;
 static kthread_t* gMain;
@@ -81,6 +83,22 @@ WRAP(MATFIND, void*, BrMaterialFind, (const char* n), (n))
 WRAP_VOID(MATUPD, BrMaterialUpdate, (void* m, unsigned short f), (m, f))
 WRAP_VOID(CALLBACKS, SetModelCallbacks, (void* c), (c))
 WRAP_VOID(CHARDIR, SetCharacterDirectionAR, (void* c, void* d, void* u), (c, d, u))
+WRAP_VOID(SERVICE, PossibleService, (void), ())
+WRAP_VOID(LOADBAR, DrawLoadingBar, (int p), (p))
+WRAP_VOID(MUNGE, MungeTrackModel, (void* m), (m))
+WRAP_VOID(TREESURG, PossibleTreeSurgery, (void* m), (m))
+WRAP_VOID(DODGY, DodgyModelUpdate, (void* m), (m))
+WRAP_VOID(SMOOTHMAT, SmoothificateWorldMaterial, (void* m), (m))
+WRAP(ACTLOAD, void*, BrActorLoad, (char* f), (f))
+WRAP_VOID(SMASHENV, ReadSmashableEnvironment, (void* f, const char* p), (f, p))
+WRAP_VOID(PVSLOAD, DCPvsLoad, (const void* s, const char* p), (s, p))
+WRAP_VOID(AIWORLD, LoadAIWorldTrackInfo, (void* f), (f))
+WRAP_VOID(DRONES, LoadPerRaceDroneStuff, (void), ())
+WRAP_VOID(FARMERGE, DCFarModelsMerge, (void), ())
+WRAP_VOID(BOOTSKID, InitSkids, (void), ())
+WRAP_VOID(BOOTPED, InitPolyPedSystem, (void), ())
+WRAP_VOID(BOOTHEAD, LoadHeadupImages, (void), ())
+WRAP_VOID(BOOTGAME, InitGame, (int s), (s))
 
 ssize_t __real_fs_read(file_t f, void* buf, size_t n);
 ssize_t __wrap_fs_read(file_t f, void* buf, size_t n) {
@@ -93,23 +111,53 @@ ssize_t __wrap_fs_read(file_t f, void* buf, size_t n) {
     return r;
 }
 
+/* Where the program is 500 times a second: TMU1 interrupts and the PC they interrupt.
+ * Printed as [pc] lines at the 80th report (tools/dreamcast/pcprofile.py reads them). */
+#define SAMPLES 16384
+static uint32_t gPc[SAMPLES];
+static unsigned gPcs, gPc_stop;
+
+static void Tick(irq_t pCode, irq_context_t* pContext, void* pData) {
+    timer_clear(TMU1);
+    if (gPcs < SAMPLES && !gPc_stop) {
+        gPc[gPcs++] = pContext->pc;
+    }
+}
+
+static void PcReport(void) {
+    unsigned i;
+
+    gPc_stop = 1;
+    timer_stop(TMU1);
+    for (i = 0; i < gPcs; i++) {
+        printf("[pc] %08x\n", (unsigned)gPc[i]);
+    }
+    gPcs = 0;
+}
+
 void DCLoadTimeReport(void) {
     const uint64_t now = timer_us_gettime64();
     int i;
 
     if (gMain == NULL) {
         gMain = thd_get_current();
+#ifdef CARPOCALYPSE2_DC_PCSAMPLE /* the interrupts slow the run: only when asked */
+        irq_set_handler(EXC_TMU1_TUNI1, Tick, NULL);
+        timer_prime(TMU1, 500, 1);
+        timer_start(TMU1);
+#endif
     }
-    printf("[time] at %u ms, +%u ms, %u KB:", (unsigned)(now / 1000), (unsigned)((now - gLast) / 1000), gKbytes);
+    /* the lines wait in memory: a serial line costs a thousandth of the load it measures */
+    gText_len += snprintf(gText + gText_len, sizeof(gText) - gText_len, "[time] at %u ms, +%u ms, %u KB:", (unsigned)(now / 1000), (unsigned)((now - gLast) / 1000), gKbytes);
     for (i = 0; i < KINDS; i++) {
-        if (gCalls[i] != 0) {
-            printf(" %s %u/%u", kName[i], (unsigned)(gSelf[i] / 1000), gCalls[i]);
+        if (gCalls[i] != 0 && gText_len < sizeof(gText) - 80) {
+            gText_len += snprintf(gText + gText_len, sizeof(gText) - gText_len, " %s %u/%u", kName[i], (unsigned)(gSelf[i] / 1000), gCalls[i]);
         }
         gSelf[i] = 0;
         gCalls[i] = 0;
     }
-    putchar('\n');
-    { extern void DCCacheReport(void); static int n; if (++n == 80) DCCacheReport(); }
+    gText_len += snprintf(gText + gText_len, sizeof(gText) - gText_len, "\n");
+    { extern void DCCacheReport(void); static int n; if (++n == 80) { fputs(gText, stdout); DCCacheReport(); PcReport(); } }
     gKbytes = 0;
     gLast = now;
 }
